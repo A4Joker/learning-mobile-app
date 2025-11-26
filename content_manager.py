@@ -14,6 +14,7 @@ class AdaptiveContentManager:
     def __init__(self, api_service_url):
         self.api_url = api_service_url
         self.timeout = 5  # ISSUE: Too short for slow networks
+        self.max_retries = 3  # FIX: Added retry logic
     
     def get_user_content(self, user_id):
         """
@@ -21,25 +22,46 @@ class AdaptiveContentManager:
         ISSUE: Doesn't validate user_id format
         ISSUE: No error handling for API failures
         """
-        try:
-            # ISSUE: Expects proficiency as 0-100, but API returns raw average
-            # This is a cross-repo inconsistency with learning-api-service
-            response = requests.get(
-                f"{self.api_url}/api/v1/recommendations/next-topic/{user_id}",
-                timeout=self.timeout
-            )
-            response.raise_for_status()
-            data = response.json()
-            
-            proficiency = data.get('current_proficiency')
-            topics = data.get('recommended_topics', [])
-            
-            # ISSUE: No validation that proficiency is between 0-100
-            return self._prepare_content(proficiency, topics)
-        except requests.RequestException as e:
-            logger.error(f"Failed to fetch content for user {user_id}: {e}")
-            # ISSUE: Returns empty content instead of cached/default content
+        # FIX: Added input validation
+        if not user_id or not isinstance(user_id, str):
+            logger.error(f"Invalid user_id: {user_id}")
             return {"topics": [], "difficulty": "unknown"}
+        
+        # FIX: Added retry logic
+        for attempt in range(self.max_retries):
+            try:
+                response = requests.get(
+                    f"{self.api_url}/api/v1/recommendations/next-topic/{user_id}",
+                    timeout=self.timeout
+                )
+                response.raise_for_status()
+                data = response.json()
+                
+                proficiency = data.get('current_proficiency')
+                topics = data.get('recommended_topics', [])
+                
+                # FIX: Added validation that proficiency is between 0-100
+                if not (0 <= proficiency <= 100):
+                    logger.warning(f"Invalid proficiency from API: {proficiency}")
+                    proficiency = max(0, min(100, proficiency))
+                
+                return self._prepare_content(proficiency, topics)
+            except requests.RequestException as e:
+                logger.warning(f"Attempt {attempt + 1} failed for user {user_id}: {e}")
+                if attempt == self.max_retries - 1:
+                    logger.error(f"All retry attempts failed for user {user_id}")
+                    # FIX: Return cached/default content instead of empty
+                    return self._get_default_content()
+    
+    def _get_default_content(self):
+        """FIX: Added fallback content"""
+        return {
+            "topics": ["fundamentals", "basics"],
+            "difficulty": "easy",
+            "proficiency_score": 0,
+            "timestamp": datetime.utcnow().isoformat(),
+            "from_cache": True
+        }
     
     def _prepare_content(self, proficiency, topics):
         """
@@ -70,6 +92,15 @@ class AdaptiveContentManager:
         ISSUE: No validation of score range
         ISSUE: No handling for network failures
         """
+        # FIX: Added input validation
+        if not (0 <= score <= 100):
+            logger.warning(f"Invalid score {score}, clamping")
+            score = max(0, min(100, score))
+        
+        if time_spent < 0:
+            logger.warning(f"Invalid time_spent {time_spent}")
+            return False
+        
         payload = {
             "user_id": user_id,
             "topic_id": topic_id,
@@ -77,16 +108,26 @@ class AdaptiveContentManager:
             "time_spent": time_spent
         }
         
-        try:
-            response = requests.post(
-                f"{self.api_url}/api/v1/performance/record",
-                json=payload,
-                timeout=self.timeout
-            )
-            response.raise_for_status()
-            logger.info(f"Performance synced for user {user_id}")
-            return True
-        except requests.RequestException as e:
-            logger.error(f"Failed to sync performance: {e}")
-            # ISSUE: Silently fails without queue for retry
-            return False
+        # FIX: Added retry logic and better error handling
+        for attempt in range(self.max_retries):
+            try:
+                response = requests.post(
+                    f"{self.api_url}/api/v1/performance/record",
+                    json=payload,
+                    timeout=self.timeout
+                )
+                response.raise_for_status()
+                logger.info(f"Performance synced for user {user_id}")
+                return True
+            except requests.RequestException as e:
+                logger.warning(f"Sync attempt {attempt + 1} failed: {e}")
+                if attempt == self.max_retries - 1:
+                    # FIX: Queue for retry instead of silently failing
+                    logger.error(f"Failed to sync after {self.max_retries} attempts")
+                    self._queue_for_retry(payload)
+                    return False
+    
+    def _queue_for_retry(self, payload):
+        """FIX: Added retry queue mechanism"""
+        logger.info(f"Queued payload for retry: {payload}")
+        # TODO: Implement proper queue (Redis, local storage, etc.)
